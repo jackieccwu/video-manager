@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QMenuBar, QMenu, QStatusBar, QMessageBox, QProgressDialog,
@@ -14,6 +15,7 @@ from models import Video
 from config import get_config, save_config
 from services.device_manager import device_for_path, device_info_by_serial
 from ui.widgets.device_panel import DevicePanelWidget
+from ui.widgets.filter_tags import FilterTagsWidget
 from ui.widgets.search_bar import SearchBarWidget
 from ui.widgets.video_table import VideoTableView
 from ui.widgets.video_grid import VideoGridWidget
@@ -130,7 +132,13 @@ class FetchMetadataWorker(QThread):
                     if actress not in video.actresses:
                         video.actresses.append(actress)
 
+                # Collect actress names for tag filtering
+                actress_names = {a.name for a in video.actresses}
+
                 for tag_name in result.tags:
+                    # Skip tags that are actually actress names
+                    if tag_name in actress_names:
+                        continue
                     tag = session.query(Tag).filter(
                         Tag.tag_name == tag_name
                     ).first()
@@ -141,6 +149,7 @@ class FetchMetadataWorker(QThread):
                     if tag not in video.tags:
                         video.tags.append(tag)
 
+                video.metadata_source = "scraper"
                 session.commit()
                 updated += 1
                 self.progress.emit(idx + 1, total, video.file_name)
@@ -157,6 +166,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Video Archive Manager")
         self.resize(1280, 800)
         self.setMinimumSize(960, 600)
+        self._current_filters: dict = {}
 
         self.setup_menu()
         self.setup_toolbar()
@@ -219,7 +229,13 @@ class MainWindow(QMainWindow):
         self.search_bar = SearchBarWidget()
         self.search_bar.search_triggered.connect(self._on_search)
         self.search_bar.scan_triggered.connect(self._start_scan)
+        self.search_bar.scope_changed.connect(self._on_scope_changed)
         main_layout.addWidget(self.search_bar)
+
+        # Filter tags (checkable chips, shown when scope ≠ 全部)
+        self.filter_tags = FilterTagsWidget()
+        self.filter_tags.filters_changed.connect(self._on_tag_filters_changed)
+        main_layout.addWidget(self.filter_tags)
 
         main_splitter = QSplitter(Qt.Horizontal)
 
@@ -248,6 +264,12 @@ class MainWindow(QMainWindow):
         self.view_tabs.addTab(self.video_grid, "缩略图")
 
         self.video_table.video_selected.connect(self._show_detail)
+        self.video_table.move_video_requested.connect(self._on_move_video)
+        self.video_table.delete_records_requested.connect(self._on_delete_records)
+        self.video_table.delete_files_requested.connect(self._on_delete_files)
+        self.video_table.fetch_metadata_requested.connect(self._on_fetch_metadata_batch)
+        self.video_table.clear_metadata_requested.connect(self._on_clear_metadata)
+        self.video_table.selection_summary.connect(self._on_selection_summary)
         self.video_grid.video_selected.connect(self._show_detail)
 
         main_splitter.addWidget(self.view_tabs)
@@ -263,41 +285,26 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("就绪")
 
     # ── Data Loading ──────────────────────────────────
-    def _load_videos(self, keyword: str = "", filter_type: str = "",
-                     sort_by: str = ""):
+    def _load_videos(self, keyword: str = "", sort_by: str = ""):
         session = get_session()
         try:
             query = session.query(Video)
 
+            # Keyword search (always across all fields)
             if keyword:
                 like = f"%{keyword}%"
-                if filter_type == "按女优":
-                    from models import video_actresses, Actress
-                    actress_ids = session.query(Actress.id).filter(
-                        Actress.name.like(like)
-                    ).subquery()
-                    video_ids = session.query(video_actresses.c.video_id).filter(
-                        video_actresses.c.actress_id.in_(actress_ids)
-                    ).subquery()
-                    query = query.filter(Video.id.in_(video_ids))
-                elif filter_type == "按标签":
-                    from models import video_tags, Tag
-                    tag_ids = session.query(Tag.id).filter(
-                        Tag.tag_name.like(like)
-                    ).subquery()
-                    video_ids = session.query(video_tags.c.video_id).filter(
-                        video_tags.c.tag_id.in_(tag_ids)
-                    ).subquery()
-                    query = query.filter(Video.id.in_(video_ids))
-                elif filter_type == "按番号":
-                    query = query.filter(Video.code_number.like(like))
-                else:
-                    query = query.filter(
-                        (Video.file_name.like(like)) |
-                        (Video.title.like(like)) |
-                        (Video.code_number.like(like)) |
-                        (Video.file_path.like(like))
-                    )
+                query = query.filter(
+                    (Video.file_name.like(like)) |
+                    (Video.title.like(like)) |
+                    (Video.code_number.like(like)) |
+                    (Video.file_path.like(like))
+                )
+
+            # Scope-based tag filters
+            scope = self.search_bar.scope_combo.currentText()
+            selected = self.filter_tags._selected
+            if scope != "全部" and selected:
+                query = self._apply_scope_filter(query, scope, selected, session)
 
             if sort_by == "文件大小":
                 query = query.order_by(Video.file_size.desc())
@@ -441,8 +448,58 @@ class MainWindow(QMainWindow):
             parts.append(f"{not_found} 个未找到")
         self.status_bar.showMessage("元数据: " + "，".join(parts))
 
-    def _on_search(self, keyword: str, filter_type: str, sort_by: str):
-        self._load_videos(keyword, filter_type, sort_by)
+    def _on_search(self, keyword: str, sort_by: str):
+        self._load_videos(keyword, sort_by)
+
+    @staticmethod
+    def _apply_scope_filter(query, scope: str, values: set[str], session):
+        """Apply scope-based filter to query. Returns modified query."""
+        from models import Actress, Tag as TagModel, video_actresses, video_tags
+        q = query
+
+        if scope == "女优":
+            q = q.filter(Video.actresses.any(Actress.name.in_(values)))
+        elif scope == "标签":
+            q = q.filter(Video.tags.any(TagModel.tag_name.in_(values)))
+        elif scope == "解析度":
+            conditions = []
+            for v in values:
+                if v == "4K":
+                    conditions.append(Video.height >= 2160)
+                elif v == "1080p":
+                    conditions.append((Video.height >= 1080) & (Video.height < 2160))
+                elif v == "720p":
+                    conditions.append((Video.height >= 720) & (Video.height < 1080))
+                elif v == "SD":
+                    conditions.append(Video.height < 720)
+            if conditions:
+                from sqlalchemy import or_
+                q = q.filter(or_(*conditions))
+        elif scope == "档案大小":
+            GB = 1073741824
+            conditions = []
+            for v in values:
+                if v == "< 1 GB":
+                    conditions.append(Video.file_size < GB)
+                elif v == "1-5 GB":
+                    conditions.append((Video.file_size >= GB) & (Video.file_size < 5 * GB))
+                elif v == "5-10 GB":
+                    conditions.append((Video.file_size >= 5 * GB) & (Video.file_size < 10 * GB))
+                elif v == "> 10 GB":
+                    conditions.append(Video.file_size > 10 * GB)
+            if conditions:
+                from sqlalchemy import or_
+                q = q.filter(or_(*conditions))
+
+        return q
+
+    def _on_scope_changed(self, scope: str):
+        self.filter_tags.set_scope(scope)
+
+    def _on_tag_filters_changed(self, selected: list[str]):
+        keyword = self.search_bar.search_input.text().strip()
+        sort_by = self.search_bar.sort_combo.currentText()
+        self._load_videos(keyword, sort_by)
 
     def _on_device_selected(self, serial: str):
         """Filter videos by device serial (not path prefix)."""
@@ -450,7 +507,14 @@ class MainWindow(QMainWindow):
         try:
             query = session.query(Video).filter(
                 Video.source_device_serial == serial
-            ).order_by(Video.created_at.desc())
+            )
+            # Apply scope filter
+            scope = self.search_bar.scope_combo.currentText()
+            selected = self.filter_tags._selected
+            if scope != "全部" and selected:
+                query = self._apply_scope_filter(
+                    query, scope, selected, session)
+            query = query.order_by(Video.created_at.desc())
             videos = query.all()
             self.video_table.set_videos(videos)
             self.video_grid.set_videos(videos)
@@ -467,6 +531,12 @@ class MainWindow(QMainWindow):
                 query = query.filter(Video.source_device_serial == serial)
             prefix = path if path.endswith("\\") else path + "\\"
             query = query.filter(Video.file_path.like(prefix + "%"))
+            # Apply scope filter
+            scope = self.search_bar.scope_combo.currentText()
+            selected = self.filter_tags._selected
+            if scope != "全部" and selected:
+                query = self._apply_scope_filter(
+                    query, scope, selected, session)
             query = query.order_by(Video.created_at.desc())
             videos = query.all()
             self.video_table.set_videos(videos)
@@ -477,6 +547,155 @@ class MainWindow(QMainWindow):
 
     def _show_detail(self, video: Video):
         self.detail_panel.show_video(video)
+
+    # ── Context menu handlers ────────────────────────
+
+    def _on_move_video(self, video_id: int):
+        """Move a video file to another folder."""
+        from PySide6.QtWidgets import QFileDialog
+        session = get_session()
+        try:
+            video = session.query(Video).get(video_id)
+            if not video or not os.path.exists(video.file_path):
+                QMessageBox.warning(self, "错误", "文件不存在。")
+                return
+
+            dest = QFileDialog.getExistingDirectory(self, "选择目标文件夹")
+            if not dest:
+                return
+
+            src = video.file_path
+            new_path = os.path.join(dest, os.path.basename(src))
+
+            if os.path.exists(new_path):
+                QMessageBox.warning(self, "错误",
+                                    f"目标文件已存在:\n{new_path}")
+                return
+
+            shutil.move(src, new_path)
+
+            # Update DB
+            video.file_path = new_path
+            video.file_name = os.path.basename(new_path)
+            serial = device_for_path(new_path)
+            if serial:
+                video.source_device_serial = serial
+            session.commit()
+
+            self._load_videos()
+            self.device_panel.refresh()
+            self.status_bar.showMessage(f"已移动: {os.path.basename(new_path)}")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"移动失败:\n{e}")
+        finally:
+            session.close()
+
+    def _on_delete_records(self, video_ids: list[int]):
+        """Remove video records from DB (keep files on disk)."""
+        count = len(video_ids)
+        reply = QMessageBox.question(
+            self, "确认删除",
+            f"确定要删除 {count} 个视频记录吗？\n（文件不会从磁盘删除）",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        session = get_session()
+        try:
+            deleted = session.query(Video).filter(
+                Video.id.in_(video_ids)
+            ).delete(synchronize_session=False)
+            session.commit()
+            self._load_videos()
+            self.device_panel.refresh()
+            self.status_bar.showMessage(f"已删除 {deleted} 条记录")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
+        finally:
+            session.close()
+
+    def _on_delete_files(self, video_ids: list[int]):
+        """Remove video records from DB AND delete files from disk."""
+        count = len(video_ids)
+        reply = QMessageBox.question(
+            self, "确认删除",
+            f"确定要删除 {count} 个视频及其文件吗？\n⚠ 文件将被永久删除！",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        session = get_session()
+        try:
+            videos = session.query(Video).filter(
+                Video.id.in_(video_ids)
+            ).all()
+            deleted = 0
+            for v in videos:
+                if v.file_path and os.path.exists(v.file_path):
+                    try:
+                        os.remove(v.file_path)
+                    except OSError:
+                        pass
+                session.delete(v)
+                deleted += 1
+            session.commit()
+            self._load_videos()
+            self.device_panel.refresh()
+            self.status_bar.showMessage(f"已删除 {deleted} 个视频及文件")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
+        finally:
+            session.close()
+
+    def _on_clear_metadata(self, video_ids: list[int]):
+        """Clear metadata fields so they can be re-scraped."""
+        reply = QMessageBox.question(
+            self, "确认清除",
+            f"确定要清除 {len(video_ids)} 个视频的元数据吗？\n（标题/女优/标签/年份将被清空，可重新获取）",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        session = get_session()
+        try:
+            videos = session.query(Video).filter(Video.id.in_(video_ids)).all()
+            for v in videos:
+                v.title = None
+                v.release_year = None
+                v.metadata_source = ""
+                v.actresses.clear()
+                v.tags.clear()
+            session.commit()
+            self._load_videos()
+            self.device_panel.refresh()
+            self.status_bar.showMessage(f"已清除 {len(videos)} 个视频的元数据")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"清除失败:\n{e}")
+        finally:
+            session.close()
+
+    def _on_fetch_metadata_batch(self, video_ids: list[int]):
+        """Fetch metadata for selected videos (called from context menu)."""
+        if not video_ids:
+            return
+        self._progress_dlg = _make_progress_dialog("获取元数据", "正在准备...", self)
+        self._worker = FetchMetadataWorker(video_ids)
+        self._worker.progress.connect(self._on_metadata_progress)
+        self._worker.finished.connect(self._on_metadata_finished)
+        self._progress_dlg.canceled.connect(self._worker.cancel)
+        self._worker.start()
+
+    def _on_selection_summary(self, text: str):
+        """Display selection summary in status bar, or restore video count."""
+        if text:
+            self.status_bar.showMessage(text)
+        else:
+            # Restore: count total from current view
+            # (rely on _load_videos having set the count previously)
+            pass
 
     def closeEvent(self, event):
         self.video_table.save_state()

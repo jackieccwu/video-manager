@@ -1,20 +1,40 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QTableView, QHeaderView, QAbstractItemView, QMenu
+    QWidget, QVBoxLayout, QTableView, QHeaderView, QAbstractItemView,
+    QMenu, QApplication,
 )
 from PySide6.QtCore import Qt, Signal, QAbstractTableModel, QModelIndex, QSortFilterProxyModel
 from PySide6.QtGui import QIcon, QAction
-from models import Video
+from PySide6.QtWidgets import QStyledItemDelegate, QLineEdit
+from models import Video, Actress, Tag as TagModel
 from services.file_utils import format_size
 
 COLUMN_STATE_FILE = str(Path.home() / ".video-manager" / "column_state.json")
 
-DEFAULT_COLUMNS = ["缩略图", "文件名", "番号", "影片名", "女优", "标签", "时长", "分辨率", "大小", "位置"]
-DEFAULT_WIDTHS = [100, 280, 100, 220, 130, 130, 60, 80, 70, 250]
+# Col 0=status, 1=thumbnail, 2=filename, 3=code, 4=title, 5=actresses, 6=tags,
+# 7=duration, 8=resolution, 9=size, 10=location
+DEFAULT_COLUMNS = ["状态", "缩略图", "文件名", "番号", "影片名", "女优", "标签", "时长", "分辨率", "大小", "位置"]
+DEFAULT_WIDTHS = [40, 100, 280, 100, 220, 130, 130, 60, 80, 70, 250]
+
+# Columns that are editable via double-click
+EDITABLE_COLS = {3, 4, 5, 6}  # 番号, 影片名, 女优, 标签
+
+
+def _compute_status(video: Video) -> tuple[str, str]:
+    """Return (icon, tooltip) for the status column."""
+    if not video.code_number:
+        return "🔴", "无番号"
+    has_title = bool(video.title and video.title.strip())
+    if has_title:
+        if video.metadata_source == "manual":
+            return "🔵", "手动补充"
+        return "🟢", "自动完整"
+    return "🟡", "缺元数据"
 
 
 class VideoTableModel(QAbstractTableModel):
@@ -45,6 +65,12 @@ class VideoTableModel(QAbstractTableModel):
             return self.COLUMNS[section]
         return None
 
+    def flags(self, index):
+        f = super().flags(index)
+        if index.column() in EDITABLE_COLS:
+            f |= Qt.ItemIsEditable
+        return f
+
     def data(self, index, role):
         if not index.isValid():
             return None
@@ -54,9 +80,16 @@ class VideoTableModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return self._display_text(video, col)
 
-        if role == Qt.DecorationRole and col == 0:
+        if role == Qt.ToolTipRole and col == 0:
+            _, tip = _compute_status(video)
+            return tip
+
+        if role == Qt.DecorationRole and col == 1:
             if video.thumbnail_path:
                 return QIcon(video.thumbnail_path)
+
+        if role == Qt.EditRole and col in EDITABLE_COLS:
+            return self._display_text(video, col)
 
         if role == Qt.UserRole:
             return video
@@ -66,70 +99,138 @@ class VideoTableModel(QAbstractTableModel):
 
         return None
 
+    def setData(self, index, value, role=Qt.EditRole):
+        if not index.isValid() or role != Qt.EditRole:
+            return False
+        video = self._videos[index.row()]
+        col = index.column()
+        text = str(value).strip()
+
+        try:
+            self._save_edit(video, col, text)
+            self.dataChanged.emit(index, index, [Qt.DisplayRole])
+            return True
+        except Exception:
+            return False
+
+    def _save_edit(self, video: Video, col: int, text: str):
+        """Persist an inline edit to the DB."""
+        from database import get_session
+        session = get_session()
+        try:
+            v = session.merge(video)
+
+            if col == 3:  # 番号
+                v.code_number = text if text else None
+
+            elif col == 4:  # 影片名
+                v.title = text if text else None
+                if text:
+                    v.metadata_source = "manual"
+
+            elif col == 5:  # 女优
+                names = [n.strip() for n in text.split(",") if n.strip()]
+                v.actresses.clear()
+                for name in names:
+                    a = session.query(Actress).filter(Actress.name == name).first()
+                    if not a:
+                        a = Actress(name=name)
+                        session.add(a)
+                        session.flush()
+                    v.actresses.append(a)
+                if names:
+                    v.metadata_source = "manual"
+
+            elif col == 6:  # 标签
+                names = [n.strip() for n in text.split(",") if n.strip()]
+                actress_names = {a.name for a in v.actresses}
+                v.tags.clear()
+                for name in names:
+                    if name in actress_names:
+                        continue
+                    t = session.query(TagModel).filter(TagModel.tag_name == name).first()
+                    if not t:
+                        t = TagModel(tag_name=name)
+                        session.add(t)
+                        session.flush()
+                    v.tags.append(t)
+                if names:
+                    v.metadata_source = "manual"
+
+            session.commit()
+        finally:
+            session.close()
+
     def _display_text(self, video: Video, col: int) -> str:
-        if col == 1:
-            return video.file_name or ""
-        elif col == 2:
-            return video.code_number or ""
-        elif col == 3:
-            return video.title or ""
-        elif col == 4:
-            if video.actresses:
-                return ", ".join(a.name for a in video.actresses)
-            return ""
-        elif col == 5:
-            if video.tags:
-                return ", ".join(t.tag_name for t in video.tags)
-            return ""
-        elif col == 6:
+        if col == 0:  icon, _ = _compute_status(video); return icon
+        # col 1 = thumbnail (decoration only)
+        if col == 2:  return video.file_name or ""
+        if col == 3:  return video.code_number or ""
+        if col == 4:  return video.title or ""
+        if col == 5:  return ", ".join(a.name for a in video.actresses) if video.actresses else ""
+        if col == 6:  return ", ".join(t.tag_name for t in video.tags) if video.tags else ""
+        if col == 7:
             if video.duration:
                 m, s = divmod(int(video.duration), 60)
                 return f"{m}:{s:02d}"
             return ""
-        elif col == 7:
+        if col == 8:
             if video.width and video.height:
                 return f"{video.width}x{video.height}"
             return ""
-        elif col == 8:
-            return format_size(video.file_size or 0)
-        elif col == 9:
-            import os
-            return os.path.dirname(video.file_path) or ""
+        if col == 9:  return format_size(video.file_size or 0)
+        if col == 10: return Path(video.file_path).parent.as_posix() if video.file_path else ""
         return ""
 
     def _sort_value(self, video: Video, col: int):
-        if col == 0:
-            return video.thumbnail_path or ""
-        elif col == 1:
-            return (video.file_name or "").lower()
-        elif col == 2:
-            return (video.code_number or "").lower()
-        elif col == 3:
-            return (video.title or "").lower()
-        elif col == 4:
-            if video.actresses:
-                return ", ".join(a.name for a in video.actresses).lower()
-            return ""
-        elif col == 5:
-            if video.tags:
-                return ", ".join(t.tag_name for t in video.tags).lower()
-            return ""
-        elif col == 6:
-            return video.duration or 0
-        elif col == 7:
-            return (video.width or 0) * (video.height or 0)
-        elif col == 8:
-            return video.file_size or 0
-        elif col == 9:
-            import os
-            return os.path.dirname(video.file_path or "").lower()
+        if col == 0:  return 0 if video.code_number else 1
+        if col == 1:  return video.thumbnail_path or ""
+        if col == 2:  return (video.file_name or "").lower()
+        if col == 3:  return (video.code_number or "").lower()
+        if col == 4:  return (video.title or "").lower()
+        if col == 5:  return ", ".join(a.name for a in video.actresses).lower() if video.actresses else ""
+        if col == 6:  return ", ".join(t.tag_name for t in video.tags).lower() if video.tags else ""
+        if col == 7:  return video.duration or 0
+        if col == 8:  return (video.width or 0) * (video.height or 0)
+        if col == 9:  return video.file_size or 0
+        if col == 10: return Path(video.file_path).parent.as_posix() if video.file_path else ""
         return ""
 
+
+class WideEditDelegate(QStyledItemDelegate):
+    """Delegate that opens a wide editor for text-heavy columns;
+    falls back to default behavior for non-editable columns."""
+
+    def createEditor(self, parent, option, index):
+        if index.column() not in EDITABLE_COLS:
+            return super().createEditor(parent, option, index)
+        editor = QLineEdit(parent)
+        text = index.data(Qt.EditRole) or ""
+        editor.setText(text)
+        editor.selectAll()
+        return editor
+
+    def updateEditorGeometry(self, editor, option, index):
+        if index.column() not in EDITABLE_COLS:
+            super().updateEditorGeometry(editor, option, index)
+            return
+        # Expand editor, anchored to the cell position
+        width = max(DEFAULT_WIDTHS[index.column()], 300)
+        rect = option.rect
+        rect.setWidth(width)
+        rect.setHeight(max(rect.height(), 26))
+        editor.setGeometry(rect)
 
 
 class VideoTableView(QWidget):
     video_selected = Signal(Video)
     video_double_clicked = Signal(Video)
+    move_video_requested = Signal(int)
+    delete_records_requested = Signal(list)
+    delete_files_requested = Signal(list)
+    fetch_metadata_requested = Signal(list)
+    clear_metadata_requested = Signal(list)   # list of video_ids
+    selection_summary = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -148,14 +249,20 @@ class VideoTableView(QWidget):
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
         self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        # Double-click: for editable cols it enters edit mode;
+        # for non-editable cols we emit video_double_clicked
+        self.table.setEditTriggers(
+            QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked
+        )
 
-        # Enable column customization
         hdr = self.table.horizontalHeader()
         hdr.setSectionsMovable(True)
         hdr.setStretchLastSection(True)
         hdr.setContextMenuPolicy(Qt.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._on_header_context_menu)
+
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_row_context_menu)
 
         self.model = VideoTableModel()
         self.proxy = QSortFilterProxyModel()
@@ -163,20 +270,19 @@ class VideoTableView(QWidget):
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole + 1)
         self.table.setModel(self.proxy)
 
+        # Wide editor for editable columns (global delegate)
+        self.table.setItemDelegate(WideEditDelegate(self))
+
         self.table.doubleClicked.connect(self._on_double_click)
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
 
-        # Apply defaults or saved state
         self._restore_state()
-
         layout.addWidget(self.table)
 
     # ── Column persistence ──────────────────────────
 
     def _restore_state(self):
-        """Restore column widths, visibility, and visual order from saved state."""
         hdr = self.table.horizontalHeader()
-        # Set default widths first
         for i, w in enumerate(DEFAULT_WIDTHS):
             if i < len(self.model.COLUMNS):
                 hdr.resizeSection(i, w)
@@ -193,15 +299,12 @@ class VideoTableView(QWidget):
                 logical_idx = self.model.COLUMNS.index(name)
             except ValueError:
                 continue
-
             if "width" in info:
                 hdr.resizeSection(logical_idx, info["width"])
-
             if not info.get("visible", True):
                 self.table.setColumnHidden(logical_idx, True)
                 self._hidden_columns.add(logical_idx)
 
-        # Restore visual column order
         ordering = []
         for name, info in cols.items():
             try:
@@ -211,7 +314,6 @@ class VideoTableView(QWidget):
             if info.get("visible", True):
                 desired_visual = info.get("visual", logical_idx)
                 ordering.append((desired_visual, logical_idx))
-
         ordering.sort()
         for target_vis, (_, logical_idx) in enumerate(ordering):
             current_vis = hdr.visualIndex(logical_idx)
@@ -219,18 +321,14 @@ class VideoTableView(QWidget):
                 hdr.moveSection(current_vis, target_vis)
 
     def save_state(self):
-        """Save column widths, visibility, and visual order."""
         hdr = self.table.horizontalHeader()
         state: dict[str, dict] = {"columns": {}}
-
         for logical_idx, name in enumerate(self.model.COLUMNS):
-            info = {
+            state["columns"][name] = {
                 "width": hdr.sectionSize(logical_idx),
                 "visible": not self.table.isColumnHidden(logical_idx),
                 "visual": hdr.visualIndex(logical_idx),
             }
-            state["columns"][name] = info
-
         try:
             Path(COLUMN_STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
             with open(COLUMN_STATE_FILE, "w", encoding="utf-8") as f:
@@ -239,10 +337,7 @@ class VideoTableView(QWidget):
             pass
 
     def _on_header_context_menu(self, pos):
-        """Right-click header: toggle column visibility."""
         hdr = self.table.horizontalHeader()
-        logical_idx = hdr.logicalIndexAt(pos)
-
         menu = QMenu(self)
         for i, name in enumerate(self.model.COLUMNS):
             action = QAction(name, self)
@@ -251,7 +346,6 @@ class VideoTableView(QWidget):
             action.setData(i)
             action.triggered.connect(lambda checked, idx=i: self._toggle_column(idx, checked))
             menu.addAction(action)
-
         menu.exec(hdr.viewport().mapToGlobal(pos))
 
     def _toggle_column(self, logical_idx: int, visible: bool):
@@ -262,19 +356,112 @@ class VideoTableView(QWidget):
             self._hidden_columns.discard(logical_idx)
         self.save_state()
 
+    # ── Row context menu ────────────────────────────
+
+    def _on_row_context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        src_index = self.proxy.mapToSource(index)
+
+        selected_rows = self.table.selectionModel().selectedRows()
+        selected_videos: list[Video] = []
+        for idx in selected_rows:
+            s = self.proxy.mapToSource(idx)
+            v = self.model.get_video(s.row())
+            if v:
+                selected_videos.append(v)
+
+        if not selected_videos:
+            return
+
+        clicked_video = self.model.get_video(src_index.row()) if src_index.isValid() else None
+        if not clicked_video:
+            clicked_video = selected_videos[0]
+
+        video = clicked_video
+        menu = QMenu(self)
+
+        # File actions
+        act_play = QAction("▶ 播放", self)
+        act_play.triggered.connect(lambda: self._play_file(video))
+        menu.addAction(act_play)
+
+        act_open = QAction("📂 打开文件夹", self)
+        act_open.triggered.connect(lambda: self._open_folder(video))
+        menu.addAction(act_open)
+
+        act_move = QAction("📦 移动到...", self)
+        act_move.triggered.connect(lambda: self.move_video_requested.emit(video.id))
+        menu.addAction(act_move)
+
+        menu.addSeparator()
+
+        # Copy
+        act_copy_code = QAction("📋 复制番号", self)
+        act_copy_code.triggered.connect(lambda: self._copy_to_clipboard(video.code_number or ""))
+        menu.addAction(act_copy_code)
+        act_copy_name = QAction("📋 复制文件名", self)
+        act_copy_name.triggered.connect(lambda: self._copy_to_clipboard(video.file_name or ""))
+        menu.addAction(act_copy_name)
+        act_copy_path = QAction("📋 复制完整路径", self)
+        act_copy_path.triggered.connect(lambda: self._copy_to_clipboard(video.file_path or ""))
+        menu.addAction(act_copy_path)
+
+        menu.addSeparator()
+
+        # Metadata
+        ids = [v.id for v in selected_videos]
+        act_fetch = QAction(f"🔍 获取元数据 ({len(selected_videos)} 个)", self)
+        act_fetch.triggered.connect(lambda: self.fetch_metadata_requested.emit(ids))
+        menu.addAction(act_fetch)
+
+        act_clear = QAction(f"🧹 清除元数据 ({len(selected_videos)} 个)", self)
+        act_clear.triggered.connect(lambda: self.clear_metadata_requested.emit(ids))
+        menu.addAction(act_clear)
+
+        menu.addSeparator()
+
+        # Delete
+        act_del_rec = QAction(f"🗑 删除记录 ({len(selected_videos)} 个)", self)
+        act_del_rec.triggered.connect(lambda: self.delete_records_requested.emit(ids))
+        menu.addAction(act_del_rec)
+        act_del_file = QAction(f"🗑 删除记录+文件 ({len(selected_videos)} 个)", self)
+        act_del_file.triggered.connect(lambda: self.delete_files_requested.emit(ids))
+        menu.addAction(act_del_file)
+
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _play_file(video: Video):
+        if video.file_path and os.path.exists(video.file_path):
+            os.startfile(video.file_path)
+
+    @staticmethod
+    def _open_folder(video: Video):
+        if video.file_path and os.path.exists(video.file_path):
+            import subprocess
+            subprocess.run(["explorer", "/select,", video.file_path])
+
+    @staticmethod
+    def _copy_to_clipboard(text: str):
+        if text:
+            QApplication.clipboard().setText(text)
+
     # ── Public ──────────────────────────────────────
 
     def set_videos(self, videos: list[Video]):
         self.model.set_videos(videos)
         if self._sort_column >= 0:
             self.proxy.sort(self._sort_column, self._sort_order)
+        self._emit_selection_summary()
 
     # ── Private slots ───────────────────────────────
 
     def _on_double_click(self, index):
         src_index = self.proxy.mapToSource(index)
+        col = src_index.column()
         video = src_index.data(Qt.UserRole)
-        if video:
+        if video and col not in EDITABLE_COLS:
+            # Non-editable col: emit for detail panel, etc.
             self.video_double_clicked.emit(video)
 
     def _on_selection_changed(self, selected, deselected):
@@ -284,3 +471,33 @@ class VideoTableView(QWidget):
             video = src_index.data(Qt.UserRole)
             if video:
                 self.video_selected.emit(video)
+        self._emit_selection_summary()
+
+    def _emit_selection_summary(self):
+        selected_rows = self.table.selectionModel().selectedRows()
+        videos: list[Video] = []
+        for idx in selected_rows:
+            s = self.proxy.mapToSource(idx)
+            v = self.model.get_video(s.row())
+            if v:
+                videos.append(v)
+
+        if not videos:
+            self.selection_summary.emit("")
+            return
+
+        count = len(videos)
+        total_size = sum(v.file_size or 0 for v in videos)
+        total_dur = sum(v.duration or 0 for v in videos)
+        heights = [v.height for v in videos if v.height]
+        avg_res = f"{int(sum(heights) / len(heights))}p" if heights else "—"
+
+        d_h, d_rem = divmod(int(total_dur), 3600)
+        d_m, d_s = divmod(d_rem, 60)
+        dur_str = f"{d_h}:{d_m:02d}:{d_s:02d}" if d_h else f"{d_m}:{d_s:02d}"
+
+        summary = (f"已选 {count} 个 | "
+                   f"总大小: {format_size(total_size)} | "
+                   f"总时长: {dur_str} | "
+                   f"平均: {avg_res}")
+        self.selection_summary.emit(summary)

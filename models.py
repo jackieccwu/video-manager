@@ -46,6 +46,7 @@ class Video(Base):
     title: Mapped[str | None] = mapped_column(String(512))
     code_number: Mapped[str | None] = mapped_column(String(64), index=True)
     release_year: Mapped[int | None] = mapped_column(Integer)
+    metadata_source: Mapped[str] = mapped_column(String(16), default="", server_default="")
 
     # Storage
     source_device_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("storage_devices.id"))

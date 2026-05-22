@@ -7,8 +7,9 @@ from PySide6.QtCore import Signal
 
 
 class SearchBarWidget(QWidget):
-    search_triggered = Signal(str, str, str)  # keyword, filter_type, sort_by
+    search_triggered = Signal(str, str)     # keyword, sort_by
     scan_triggered = Signal()
+    scope_changed = Signal(str)             # "全部" | "女优" | "标签" | "解析度" | "档案大小"
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -23,9 +24,10 @@ class SearchBarWidget(QWidget):
         self.search_input.returnPressed.connect(self._on_search)
         layout.addWidget(self.search_input, 3)
 
-        self.filter_combo = QComboBox()
-        self.filter_combo.addItems(["全部", "按女优", "按标签", "按番号", "按年份"])
-        layout.addWidget(self.filter_combo, 1)
+        self.scope_combo = QComboBox()
+        self.scope_combo.addItems(["全部", "女优", "标签", "解析度", "档案大小"])
+        self.scope_combo.currentTextChanged.connect(self.scope_changed.emit)
+        layout.addWidget(self.scope_combo, 1)
 
         self.sort_combo = QComboBox()
         self.sort_combo.addItems(["日期最新", "日期最旧", "文件大小", "时长", "名称 A-Z"])
@@ -41,6 +43,5 @@ class SearchBarWidget(QWidget):
 
     def _on_search(self):
         keyword = self.search_input.text().strip()
-        filter_type = self.filter_combo.currentText()
         sort_by = self.sort_combo.currentText()
-        self.search_triggered.emit(keyword, filter_type, sort_by)
+        self.search_triggered.emit(keyword, sort_by)

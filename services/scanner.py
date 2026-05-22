@@ -21,7 +21,7 @@ log = logging.getLogger("video-manager.scanner")
 class ScanService:
     """Scans directories for video files, extracts metadata, and populates the DB."""
 
-    def __init__(self, generate_thumbnails: bool = False) -> None:
+    def __init__(self, generate_thumbnails: bool = True) -> None:
         self._cancel_flag = threading.Event()
         self._progress_callback: Callable[[int, int, str], None] | None = None
         self._generate_thumbnails = generate_thumbnails
@@ -121,7 +121,7 @@ class ScanService:
         ).first()
 
         if existing is not None:
-            if existing.file_size == file_size:
+            if existing.file_size == file_size and existing.thumbnail_path:
                 return False
             video = existing
         else:
