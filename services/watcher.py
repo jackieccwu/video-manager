@@ -90,17 +90,12 @@ class VideoDirHandler(FileSystemEventHandler):
             session.close()
 
     def _handle_deleted(self, path: str):
-        """File deleted — remove from database."""
-        session = get_session()
-        try:
-            video = session.query(Video).filter(Video.file_path == path).first()
-            if video:
-                session.delete(video)
-                session.commit()
-        except Exception:
-            log.warning("Watcher failed to handle delete %s", path, exc_info=True)
-        finally:
-            session.close()
+        """File disappeared. Don't delete the record — the file may have been
+        moved/renamed (same hash). The scanner reconciles on next scan."""
+        # Intentionally a no-op: we don't delete on faith.
+        # The scanner will detect missing paths and handle hash-based
+        # rename detection on the next scan cycle.
+        pass
 
 
 class WatcherService:

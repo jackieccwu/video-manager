@@ -5,7 +5,7 @@ import shutil
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QMenuBar, QMenu, QStatusBar, QMessageBox, QProgressDialog,
-    QFileDialog, QTabWidget, QToolBar
+    QFileDialog, QTabWidget, QToolBar, QApplication,
 )
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction
@@ -550,45 +550,120 @@ class MainWindow(QMainWindow):
 
     # ── Context menu handlers ────────────────────────
 
-    def _on_move_video(self, video_id: int):
-        """Move a video file to another folder."""
+    def _on_move_video(self, video_ids: list):
+        """Move one or more video files, preserving subdirectory structure."""
         from PySide6.QtWidgets import QFileDialog
+        dest = QFileDialog.getExistingDirectory(self, "选择目标文件夹")
+        if not dest:
+            return
+
+        # Resolve scan directories for relative-path calculation
+        cfg = get_config()
+        scan_dirs = cfg.all_directories()
+        dest_root = os.path.normpath(dest)
+
+        # Show progress (create with final max to avoid auto-close)
+        total = len(video_ids)
+        dlg = QProgressDialog("移动中...", "取消", 0, total, self)
+        dlg.setWindowTitle("移动文件")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.resize(PROGRESS_WIDTH, PROGRESS_HEIGHT)
+        dlg.show()
+        QApplication.processEvents()
+
+        # Cache device detection — expensive (vol command per drive)
+        from services.device_manager import detect_devices as _detect_devices
+        _online_devices = _detect_devices()
+
+        def _serial_for_path(p: str) -> str | None:
+            n = os.path.normpath(p)
+            for dev in _online_devices:
+                if n.upper().startswith(dev.drive_letter.upper()):
+                    return dev.volume_serial
+            return None
+
+        # Fetch all videos in one query, skip relationships
+        from sqlalchemy.orm import load_only, noload
         session = get_session()
-        try:
-            video = session.query(Video).get(video_id)
+        all_videos = (session.query(Video)
+                      .options(load_only(Video.id, Video.file_path,
+                                         Video.file_name),
+                               noload(Video.actresses),
+                               noload(Video.tags))
+                      .filter(Video.id.in_(video_ids))
+                      .all())
+        video_map = {v.id: v for v in all_videos}
+
+        moved = 0
+        skipped_exists = 0
+        errors: list[str] = []
+
+        for i, vid in enumerate(video_ids):
+            if dlg.wasCanceled():
+                break
+            dlg.setValue(i)
+            dlg.setLabelText(f"移动中... ({i + 1}/{total})")
+            QApplication.processEvents()
+
+            video = video_map.get(vid)
             if not video or not os.path.exists(video.file_path):
-                QMessageBox.warning(self, "错误", "文件不存在。")
-                return
+                errors.append(f"文件不存在: {video.file_name if video else '?'}")
+                continue
 
-            dest = QFileDialog.getExistingDirectory(self, "选择目标文件夹")
-            if not dest:
-                return
+            src = os.path.normpath(video.file_path)
 
-            src = video.file_path
-            new_path = os.path.join(dest, os.path.basename(src))
+            # Preserve relative subdirectory from scan root
+            target_dir = dest_root
+            for sd in scan_dirs:
+                sd_norm = os.path.normpath(sd)
+                if os.path.normcase(src).startswith(os.path.normcase(sd_norm)):
+                    rel = os.path.dirname(src[len(sd_norm):].lstrip("\\/"))
+                    if rel and rel != sd_norm:
+                        target_dir = os.path.normpath(
+                            os.path.join(dest_root, rel))
+                    break
 
+            new_path = os.path.normpath(
+                os.path.join(target_dir, os.path.basename(src)))
+
+            if os.path.normcase(new_path) == os.path.normcase(src):
+                continue
             if os.path.exists(new_path):
-                QMessageBox.warning(self, "错误",
-                                    f"目标文件已存在:\n{new_path}")
-                return
+                skipped_exists += 1
+                continue
 
-            shutil.move(src, new_path)
-
-            # Update DB
+            # Update DB FIRST so watcher won't delete the record
             video.file_path = new_path
             video.file_name = os.path.basename(new_path)
-            serial = device_for_path(new_path)
+            serial = _serial_for_path(new_path)
             if serial:
                 video.source_device_serial = serial
-            session.commit()
 
-            self._load_videos()
-            self.device_panel.refresh()
-            self.status_bar.showMessage(f"已移动: {os.path.basename(new_path)}")
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"移动失败:\n{e}")
-        finally:
-            session.close()
+            try:
+                os.makedirs(os.path.dirname(new_path), exist_ok=True)
+                shutil.move(src, new_path)
+                moved += 1
+            except OSError as e:
+                video.file_path = src
+                video.file_name = os.path.basename(src)
+                errors.append(f"{video.file_name}: {e}")
+
+        session.commit()  # single commit for all moves
+
+        dlg.setValue(total)
+        session.close()
+
+        self._load_videos()
+        self.device_panel.refresh()
+
+        msg = f"已移动 {moved} 个"
+        if skipped_exists:
+            msg += f"，{skipped_exists} 个跳过（目标已存在）"
+        if errors:
+            msg += f"，{len(errors)} 个失败"
+            QMessageBox.warning(self, "部分失败", "\n".join(errors[:5]))
+        self.status_bar.showMessage(msg)
 
     def _on_delete_records(self, video_ids: list[int]):
         """Remove video records from DB (keep files on disk)."""

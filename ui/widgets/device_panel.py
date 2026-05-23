@@ -128,7 +128,8 @@ class DevicePanelWidget(QWidget):
                         Video.source_device_serial == serial,
                         Video.file_path.like(prefix + "%"),
                     ).scalar() or 0
-                    self._counts[d] = cnt
+                    # Key by (serial, path) — different devices can share paths
+                    self._counts[(serial, d)] = cnt
         finally:
             session.close()
 
@@ -152,7 +153,7 @@ class DevicePanelWidget(QWidget):
         self.tree.addTopLevelItem(dev_item)
 
         for d in dirs:
-            d_count = self._counts.get(d, 0)
+            d_count = self._counts.get((serial, d), 0)
             child = QTreeWidgetItem([f"📂 {d}  ({d_count})"])
             child.setData(0, ROLE_KIND, "directory")
             child.setData(0, ROLE_PATH, d)

@@ -111,14 +111,18 @@ class VideoTableModel(QAbstractTableModel):
             self.dataChanged.emit(index, index, [Qt.DisplayRole])
             return True
         except Exception:
+            import traceback
+            traceback.print_exc()
             return False
 
     def _save_edit(self, video: Video, col: int, text: str):
-        """Persist an inline edit to the DB."""
+        """Persist an inline edit to the DB by ID lookup."""
         from database import get_session
         session = get_session()
         try:
-            v = session.merge(video)
+            v = session.query(Video).get(video.id)
+            if v is None:
+                return
 
             if col == 3:  # 番号
                 v.code_number = text if text else None
@@ -158,6 +162,12 @@ class VideoTableModel(QAbstractTableModel):
                     v.metadata_source = "manual"
 
             session.commit()
+            # Update the detached object so view refreshes correctly
+            if col == 3:
+                video.code_number = v.code_number
+            elif col == 4:
+                video.title = v.title
+                video.metadata_source = v.metadata_source
         finally:
             session.close()
 
@@ -182,8 +192,19 @@ class VideoTableModel(QAbstractTableModel):
         if col == 10: return Path(video.file_path).parent.as_posix() if video.file_path else ""
         return ""
 
+    @staticmethod
+    def _status_sort_key(video: Video) -> int:
+        """RED=0 < YELLOW=1 < GREEN=2 < BLUE=3"""
+        if not video.code_number:
+            return 0  # RED
+        if not video.title or not video.title.strip():
+            return 1  # YELLOW
+        if video.metadata_source == "manual":
+            return 3  # BLUE
+        return 2  # GREEN
+
     def _sort_value(self, video: Video, col: int):
-        if col == 0:  return 0 if video.code_number else 1
+        if col == 0:  return self._status_sort_key(video)
         if col == 1:  return video.thumbnail_path or ""
         if col == 2:  return (video.file_name or "").lower()
         if col == 3:  return (video.code_number or "").lower()
@@ -225,7 +246,7 @@ class WideEditDelegate(QStyledItemDelegate):
 class VideoTableView(QWidget):
     video_selected = Signal(Video)
     video_double_clicked = Signal(Video)
-    move_video_requested = Signal(int)
+    move_video_requested = Signal(list)
     delete_records_requested = Signal(list)
     delete_files_requested = Signal(list)
     fetch_metadata_requested = Signal(list)
@@ -378,6 +399,7 @@ class VideoTableView(QWidget):
             clicked_video = selected_videos[0]
 
         video = clicked_video
+        ids = [v.id for v in selected_videos]  # define early, used by multiple actions
         menu = QMenu(self)
 
         # File actions
@@ -389,8 +411,8 @@ class VideoTableView(QWidget):
         act_open.triggered.connect(lambda: self._open_folder(video))
         menu.addAction(act_open)
 
-        act_move = QAction("📦 移动到...", self)
-        act_move.triggered.connect(lambda: self.move_video_requested.emit(video.id))
+        act_move = QAction(f"📦 移动到... ({len(selected_videos)} 个)", self)
+        act_move.triggered.connect(lambda: self.move_video_requested.emit(ids))
         menu.addAction(act_move)
 
         menu.addSeparator()
@@ -409,7 +431,6 @@ class VideoTableView(QWidget):
         menu.addSeparator()
 
         # Metadata
-        ids = [v.id for v in selected_videos]
         act_fetch = QAction(f"🔍 获取元数据 ({len(selected_videos)} 个)", self)
         act_fetch.triggered.connect(lambda: self.fetch_metadata_requested.emit(ids))
         menu.addAction(act_fetch)
