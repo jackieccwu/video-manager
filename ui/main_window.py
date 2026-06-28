@@ -105,6 +105,11 @@ class FetchMetadataWorker(QThread):
                                        video.file_name if video else "")
                     continue
 
+                if video.metadata_source == "manual":
+                    self.progress.emit(idx + 1, total,
+                                       f"跳过(手动): {video.code_number}")
+                    continue
+
                 self.progress.emit(idx + 1, total,
                                    f"查询: {video.code_number}")
 
@@ -616,9 +621,6 @@ class MainWindow(QMainWindow):
         if not dest:
             return
 
-        # Resolve scan directories for relative-path calculation
-        cfg = get_config()
-        scan_dirs = cfg.all_directories()
         dest_root = os.path.normpath(dest)
 
         # Show progress (create with final max to avoid auto-close)
@@ -672,19 +674,8 @@ class MainWindow(QMainWindow):
 
             src = os.path.normpath(video.file_path)
 
-            # Preserve relative subdirectory from scan root
-            target_dir = dest_root
-            for sd in scan_dirs:
-                sd_norm = os.path.normpath(sd)
-                if os.path.normcase(src).startswith(os.path.normcase(sd_norm)):
-                    rel = os.path.dirname(src[len(sd_norm):].lstrip("\\/"))
-                    if rel and rel != sd_norm:
-                        target_dir = os.path.normpath(
-                            os.path.join(dest_root, rel))
-                    break
-
             new_path = os.path.normpath(
-                os.path.join(target_dir, os.path.basename(src)))
+                os.path.join(dest_root, os.path.basename(src)))
 
             if os.path.normcase(new_path) == os.path.normcase(src):
                 continue

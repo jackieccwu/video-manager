@@ -18,8 +18,8 @@ COLUMN_STATE_FILE = str(Path.home() / ".video-manager" / "column_state.json")
 
 # Col 0=status, 1=thumbnail, 2=filename, 3=code, 4=title, 5=actresses, 6=tags,
 # 7=duration, 8=resolution, 9=size, 10=location
-DEFAULT_COLUMNS = ["状态", "缩略图", "文件名", "番号", "影片名", "女优", "标签", "时长", "分辨率", "大小", "位置"]
-DEFAULT_WIDTHS = [40, 100, 280, 100, 220, 130, 130, 60, 80, 70, 250]
+DEFAULT_COLUMNS = ["状态", "缩略图", "文件名", "番号", "影片名", "女优", "标签", "时长", "分辨率", "大小", "位置", "磁碟名称"]
+DEFAULT_WIDTHS = [40, 100, 280, 100, 220, 130, 130, 60, 80, 70, 250, 100]
 
 # Columns that are editable via double-click
 EDITABLE_COLS = {3, 4, 5, 6}  # 番号, 影片名, 女优, 标签
@@ -168,6 +168,12 @@ class VideoTableModel(QAbstractTableModel):
             elif col == 4:
                 video.title = v.title
                 video.metadata_source = v.metadata_source
+            elif col == 5:
+                video.actresses = list(v.actresses)
+                video.metadata_source = v.metadata_source
+            elif col == 6:
+                video.tags = list(v.tags)
+                video.metadata_source = v.metadata_source
         finally:
             session.close()
 
@@ -190,6 +196,14 @@ class VideoTableModel(QAbstractTableModel):
             return ""
         if col == 9:  return format_size(video.file_size or 0)
         if col == 10: return Path(video.file_path).parent.as_posix() if video.file_path else ""
+        if col == 11:
+            if video.source_device_serial:
+                from config import get_config
+                cfg = get_config()
+                dev = cfg.devices.get(video.source_device_serial)
+                if dev and dev.volume_name:
+                    return dev.volume_name
+            return ""
         return ""
 
     @staticmethod
@@ -215,6 +229,14 @@ class VideoTableModel(QAbstractTableModel):
         if col == 8:  return (video.width or 0) * (video.height or 0)
         if col == 9:  return video.file_size or 0
         if col == 10: return Path(video.file_path).parent.as_posix() if video.file_path else ""
+        if col == 11:
+            if video.source_device_serial:
+                from config import get_config
+                cfg = get_config()
+                dev = cfg.devices.get(video.source_device_serial)
+                if dev:
+                    return dev.volume_name or ""
+            return ""
         return ""
 
 
@@ -272,9 +294,7 @@ class VideoTableView(QWidget):
         self.table.verticalHeader().setVisible(False)
         # Double-click: for editable cols it enters edit mode;
         # for non-editable cols we emit video_double_clicked
-        self.table.setEditTriggers(
-            QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked
-        )
+        self.table.setEditTriggers(QAbstractItemView.DoubleClicked)
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionsMovable(True)
@@ -481,8 +501,11 @@ class VideoTableView(QWidget):
         src_index = self.proxy.mapToSource(index)
         col = src_index.column()
         video = src_index.data(Qt.UserRole)
-        if video and col not in EDITABLE_COLS:
-            # Non-editable col: emit for detail panel, etc.
+        if video is None:
+            return
+        if col == 2:
+            self._copy_to_clipboard(video.file_name or "")
+        elif col not in EDITABLE_COLS:
             self.video_double_clicked.emit(video)
 
     def _on_selection_changed(self, selected, deselected):
