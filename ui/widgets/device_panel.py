@@ -20,6 +20,7 @@ from services.device_manager import (
 ROLE_KIND = Qt.UserRole + 2   # "all" | "device" | "directory"
 ROLE_PATH = Qt.UserRole + 1   # directory path / drive letter / serial
 ROLE_SERIAL = Qt.UserRole + 3  # device serial for context-menu ops
+ROLE_ONLINE = Qt.UserRole + 4  # bool: whether device is currently online
 
 DEVICE_TYPE_ICONS = {"local": "💽", "removable": "💿", "network": "🌐"}
 DEVICE_TYPE_LABELS = {"local": "本地磁盘", "removable": "可移动磁盘", "network": "网络驱动器"}
@@ -33,6 +34,7 @@ class DevicePanelWidget(QWidget):
     directory_selected = Signal(str, str)      # path, serial
     add_directory_requested = Signal(str)      # drive_letter hint
     scan_requested = Signal(str)               # directory path
+    device_remove_requested = Signal(str)      # serial
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -145,6 +147,7 @@ class DevicePanelWidget(QWidget):
         dev_item.setData(0, ROLE_KIND, "device")
         dev_item.setData(0, ROLE_PATH, letter)
         dev_item.setData(0, ROLE_SERIAL, serial)
+        dev_item.setData(0, ROLE_ONLINE, is_online)
         dev_item.setToolTip(0, f"序列号: {serial}\n盘符: {letter}\n卷标: {vol_name}")
 
         if not is_online:
@@ -214,5 +217,13 @@ class DevicePanelWidget(QWidget):
                 act_add.triggered.connect(
                     lambda checked=False, l=letter: self.add_directory_requested.emit(l))
                 menu.addAction(act_add)
+
+            is_online = item.data(0, ROLE_ONLINE)
+            if not is_online:
+                menu.addSeparator()
+                act_remove = QAction("删除此设备", self)
+                act_remove.triggered.connect(
+                    lambda checked=False, s=serial: self.device_remove_requested.emit(s))
+                menu.addAction(act_remove)
 
         menu.exec(self.tree.viewport().mapToGlobal(pos))

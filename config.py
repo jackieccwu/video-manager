@@ -43,6 +43,11 @@ class Config:
         if norm not in dev.dirs:
             dev.dirs.append(norm)
 
+    def remove_device(self, serial: str) -> None:
+        """Remove a device registration by volume serial."""
+        if serial in self.devices:
+            del self.devices[serial]
+
     def remove_directory(self, path: str) -> None:
         """Remove a scan directory."""
         norm = os.path.normpath(path)

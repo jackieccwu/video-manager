@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction
 
 from database import get_session
-from models import Video
+from models import Video, StorageDevice
 from config import get_config, save_config
 from services.device_manager import device_for_path, device_info_by_serial
 from ui.widgets.device_panel import DevicePanelWidget
@@ -247,6 +247,7 @@ class MainWindow(QMainWindow):
         self.device_panel.directory_selected.connect(self._on_directory_selected)
         self.device_panel.add_directory_requested.connect(self._on_add_to_device)
         self.device_panel.scan_requested.connect(self._on_scan_directory)
+        self.device_panel.device_remove_requested.connect(self._on_remove_device)
         left_panel.addWidget(self.device_panel)
 
         self.detail_panel = DetailPanelWidget()
@@ -362,6 +363,64 @@ class MainWindow(QMainWindow):
         save_config()
         self.device_panel.refresh()
         self.status_bar.showMessage(f"已添加: {norm}")
+
+    def _on_remove_device(self, serial: str):
+        """Remove a device registration from config, with option to also delete videos."""
+        cfg = get_config()
+        dev_cfg = cfg.devices.get(serial)
+        if not dev_cfg:
+            return
+        label = f"{dev_cfg.drive_letter.rstrip(chr(92))} ({dev_cfg.volume_name})"
+
+        session = get_session()
+        try:
+            video_count = session.query(Video).filter(
+                Video.source_device_serial == serial
+            ).count()
+        finally:
+            session.close()
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("确认删除")
+        msg.setIcon(QMessageBox.Warning)
+        msg.setText(f'删除设备 "{label}"？')
+        msg.setInformativeText(
+            f"该设备在数据库中有 {video_count} 条视频记录。\n"
+            "仅删除设备注册不会删除视频记录，重新添加目录后可恢复关联。"
+        )
+        btn_unregister = msg.addButton("仅删除设备注册", QMessageBox.AcceptRole)
+        btn_delete_all = msg.addButton("删除设备及视频记录", QMessageBox.DestructiveRole)
+        btn_cancel = msg.addButton("取消", QMessageBox.RejectRole)
+        msg.setDefaultButton(btn_cancel)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == btn_cancel:
+            return
+
+        cfg.remove_device(serial)
+        save_config()
+
+        if clicked == btn_delete_all:
+            session = get_session()
+            try:
+                deleted = session.query(Video).filter(
+                    Video.source_device_serial == serial
+                ).delete(synchronize_session=False)
+                session.query(StorageDevice).filter(
+                    StorageDevice.volume_serial == serial
+                ).delete()
+                session.commit()
+            finally:
+                session.close()
+            self.device_panel.refresh()
+            self._load_videos()
+            self.status_bar.showMessage(
+                f"已删除设备及 {deleted} 条视频记录: {label}")
+        else:
+            self.device_panel.refresh()
+            self._load_videos()
+            self.status_bar.showMessage(f"已删除设备: {label}")
 
     # ── Scan ──────────────────────────────────────────
     def _start_scan(self):
