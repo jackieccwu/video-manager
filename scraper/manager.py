@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import time
+import logging
 from pathlib import Path
 from scraper.base import BaseScraper, ScrapeResult
+
+log = logging.getLogger("video-manager.scraper")
 
 CACHE_TTL = 7 * 24 * 3600  # 7 days
 
@@ -43,7 +46,7 @@ class ScraperManager:
             return disk_result
 
         # Query scrapers
-        for scraper in self._scrapers:
+        for scraper in sorted(self._scrapers, key=lambda s: -s.priority):
             try:
                 result = scraper.search(code)
                 if result:
@@ -51,7 +54,7 @@ class ScraperManager:
                     self._save_to_disk(code, result)
                     return result
             except Exception:
-                continue
+                log.warning("Scraper %s failed for %s", scraper.name, code, exc_info=True)
 
         return None
 
@@ -61,19 +64,25 @@ class ScraperManager:
         return os.path.join(self._cache_dir, f"{code}.json")
 
     def _load_cache(self):
-        """Preload recent cache entries into memory."""
+        """Preload recent cache entries into memory. Delete expired files."""
         try:
             cutoff = time.time() - CACHE_TTL
             for fname in os.listdir(self._cache_dir):
                 if not fname.endswith(".json"):
                     continue
                 fpath = os.path.join(self._cache_dir, fname)
-                if os.path.getmtime(fpath) > cutoff:
-                    result = self._load_from_disk(fname[:-5])
-                    if result:
-                        self._cache[fname[:-5]] = (os.path.getmtime(fpath), result)
+                mtime = os.path.getmtime(fpath)
+                if mtime <= cutoff:
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                    continue
+                result = self._load_from_disk(fname[:-5])
+                if result:
+                    self._cache[fname[:-5]] = (mtime, result)
         except Exception:
-            pass
+            log.warning("Failed to load scraper cache", exc_info=True)
 
     def _load_from_disk(self, code: str) -> ScrapeResult | None:
         path = self._cache_path(code)

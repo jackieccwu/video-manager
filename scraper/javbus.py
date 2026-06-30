@@ -19,6 +19,10 @@ class JavBusScraper(BaseScraper):
     def name(self) -> str:
         return "javbus"
 
+    @property
+    def priority(self) -> int:
+        return 10
+
     def search(self, code_number: str) -> ScrapeResult | None:
         code = code_number.upper().strip()
         url = f"{self.BASE}/{code}"

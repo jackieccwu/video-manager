@@ -35,6 +35,11 @@ class BaseScraper(ABC):
         """Unique name for this scraper."""
         ...
 
+    @property
+    def priority(self) -> int:
+        """Higher values are tried first. Default 0."""
+        return 0
+
     @abstractmethod
     def search(self, code_number: str) -> ScrapeResult | None:
         """Search for metadata by code number. Returns None if not found."""

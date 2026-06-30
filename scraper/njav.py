@@ -24,6 +24,10 @@ class NjavScraper(BaseScraper):
     def name(self) -> str:
         return "njav"
 
+    @property
+    def priority(self) -> int:
+        return 5
+
     def search(self, code_number: str) -> ScrapeResult | None:
         code = code_number.upper().strip()
         url = f"{self.BASE}/{code}"
