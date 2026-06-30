@@ -47,8 +47,9 @@ class ScanService:
         return self._scan_paths([Path(directory)], session=session)
 
     def scan_file(self, file_path: Path, session: Session) -> None:
-        """Scan a single file (used by file watcher)."""
+        """Scan a single file (used by file watcher). Commits after processing."""
         self._process_file(session, file_path)
+        session.commit()
 
     # ── Internal ────────────────────────────────────────
 
@@ -75,9 +76,15 @@ class ScanService:
                     count += 1
             except Exception:
                 log.warning("Error processing %s", file_path, exc_info=True)
+            # Batch commit every 20 files to balance safety and performance
+            if count > 0 and count % 20 == 0:
+                session.commit()
 
         if close_session:
+            session.commit()
             session.close()
+        elif count > 0:
+            session.commit()
         return count
 
     def _collect_all(self, roots: list[Path], extensions: frozenset[str]) -> list[Path]:
@@ -91,15 +98,20 @@ class ScanService:
         return files
 
     def _collect_video_files(self, root: Path, extensions: frozenset[str]) -> list[Path]:
+        """Collect video files by per-extension glob (skips non-video files)."""
         collected: list[Path] = []
         try:
-            for entry in root.rglob("*"):
+            for ext in extensions:
                 if self._cancel_flag.is_set():
                     break
-                if entry.is_file() and entry.suffix.lower() in extensions:
-                    collected.append(entry)
-                    if self._progress_callback:
-                        self._progress_callback(0, 0, f"发现: {entry.name}")
+                pattern = f"*{ext}"
+                for entry in root.rglob(pattern):
+                    if self._cancel_flag.is_set():
+                        break
+                    if entry.is_file():
+                        collected.append(entry)
+                        if self._progress_callback:
+                            self._progress_callback(0, 0, f"发现: {entry.name}")
         except PermissionError:
             log.info("Permission denied scanning %s", root)
         return collected
@@ -178,7 +190,6 @@ class ScanService:
             except Exception:
                 log.warning("Thumbnail failed for %s", file_path_str)
 
-        session.commit()
         return True
 
     @staticmethod
