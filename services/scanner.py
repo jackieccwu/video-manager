@@ -91,13 +91,10 @@ class ScanService:
                 except Exception:
                     log.warning("Worker failed", exc_info=True)
 
-                if completed > 0 and completed % self._batch_size == 0:
-                    session.commit()
-                    if self._progress_callback:
-                        self._progress_callback(completed, total,
-                            f"已分析: {completed}/{total}")
+                if self._progress_callback:
+                    self._progress_callback(completed, total,
+                        f"已分析: {completed}/{total}")
 
-        session.commit()
         if self._progress_callback:
             self._progress_callback(completed, total, f"完成: {completed}/{total}")
 
@@ -204,6 +201,7 @@ class ScanService:
 
             return True
         finally:
+            session.commit()
             session.close()
 
     @staticmethod
