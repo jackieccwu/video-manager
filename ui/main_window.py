@@ -691,10 +691,13 @@ class MainWindow(QMainWindow):
             return
 
         repo = VideoRepository()
-        count = repo.clear_metadata(video_ids)
-        self._load_videos()
-        self.device_panel.refresh()
-        self.status_bar.showMessage(f"已清除 {count} 个视频的元数据")
+        try:
+            count = repo.clear_metadata(video_ids)
+            self._load_videos()
+            self.device_panel.refresh()
+            self.status_bar.showMessage(f"已清除 {count} 个视频的元数据")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"清除失败:\n{e}")
 
     def _on_fetch_metadata_batch(self, video_ids: list[int]):
         """Fetch metadata for selected videos (called from context menu)."""
