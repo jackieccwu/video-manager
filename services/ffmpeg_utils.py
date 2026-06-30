@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import subprocess
 import os
@@ -29,6 +30,7 @@ def _common_install_dirs() -> list[str]:
     return dirs
 
 
+@functools.lru_cache(maxsize=1)
 def _find_ffprobe() -> str:
     """Find ffprobe in PATH or common locations."""
     exe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
@@ -42,6 +44,7 @@ def _find_ffprobe() -> str:
     return "ffprobe"
 
 
+@functools.lru_cache(maxsize=1)
 def _find_ffmpeg() -> str:
     """Find ffmpeg in PATH or common locations."""
     exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"

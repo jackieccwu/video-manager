@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QPushButton, QFrame
 )
@@ -47,7 +49,7 @@ class DetailPanelWidget(QWidget):
         if video.tags:
             tag_names = ", ".join(t.tag_name for t in video.tags)
             lines.append(f"标签: {tag_names}")
-        if video.duration:
+        if video.duration and math.isfinite(video.duration):
             m, s = divmod(int(video.duration), 60)
             lines.append(f"时长: {m}:{s:02d}")
         if video.width and video.height:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -13,6 +14,25 @@ from PySide6.QtGui import QIcon, QAction
 from PySide6.QtWidgets import QStyledItemDelegate, QLineEdit
 from models import Video, Actress, Tag as TagModel
 from services.file_utils import format_size
+
+
+class SortProxy(QSortFilterProxyModel):
+    """QSortFilterProxyModel with Python-side numeric comparison.
+
+    PySide6's default QVariant comparison corrupts Python ints larger than
+    2^31-1 (~2 GB), so file_size sorting breaks for large files.
+    Overriding lessThan ensures Python int/float values compare correctly.
+    """
+
+    def lessThan(self, left, right):
+        lv = self.sourceModel().data(left, self.sortRole())
+        rv = self.sourceModel().data(right, self.sortRole())
+        # Numeric columns return int/float; strings return str.
+        # Try numeric first, fall back to default QVariant comparison.
+        if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+            return lv < rv
+        return super().lessThan(left, right)
+
 
 COLUMN_STATE_FILE = str(Path.home() / ".video-manager" / "column_state.json")
 
@@ -186,7 +206,7 @@ class VideoTableModel(QAbstractTableModel):
         if col == 5:  return ", ".join(a.name for a in video.actresses) if video.actresses else ""
         if col == 6:  return ", ".join(t.tag_name for t in video.tags) if video.tags else ""
         if col == 7:
-            if video.duration:
+            if video.duration and math.isfinite(video.duration):
                 m, s = divmod(int(video.duration), 60)
                 return f"{m}:{s:02d}"
             return ""
@@ -301,12 +321,13 @@ class VideoTableView(QWidget):
         hdr.setStretchLastSection(True)
         hdr.setContextMenuPolicy(Qt.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._on_header_context_menu)
+        hdr.sortIndicatorChanged.connect(self._on_sort_indicator_changed)
 
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_row_context_menu)
 
         self.model = VideoTableModel()
-        self.proxy = QSortFilterProxyModel()
+        self.proxy = SortProxy()
         self.proxy.setSourceModel(self.model)
         self.proxy.setSortRole(Qt.ItemDataRole.UserRole + 1)
         self.table.setModel(self.proxy)
@@ -489,13 +510,40 @@ class VideoTableView(QWidget):
 
     # ── Public ──────────────────────────────────────
 
-    def set_videos(self, videos: list[Video]):
+    def set_videos(self, videos: list[Video], sort_by: str = ""):
         self.model.set_videos(videos)
-        if self._sort_column >= 0:
+        if sort_by:
+            self._sync_sort(sort_by)
+        elif self._sort_column >= 0:
             self.proxy.sort(self._sort_column, self._sort_order)
         self._emit_selection_summary()
 
+    def _sync_sort(self, sort_by: str):
+        """Sync proxy sort and header indicator to match sort_by dropdown."""
+        hdr = self.table.horizontalHeader()
+        if sort_by == "文件大小":
+            col, order = 9, Qt.DescendingOrder
+        elif sort_by == "时长":
+            col, order = 7, Qt.DescendingOrder
+        elif sort_by == "名称 A-Z":
+            col, order = 2, Qt.AscendingOrder
+        elif sort_by == "日期最旧":
+            col, order = -1, Qt.AscendingOrder
+        else:
+            col, order = -1, Qt.DescendingOrder  # "日期最新" or default
+
+        if col >= 0:
+            self.proxy.sort(col, order)
+            hdr.setSortIndicator(col, order)
+        else:
+            self.proxy.sort(-1, Qt.AscendingOrder)
+            hdr.setSortIndicatorShown(False)
+
     # ── Private slots ───────────────────────────────
+
+    def _on_sort_indicator_changed(self, logical_index: int, order: Qt.SortOrder):
+        self._sort_column = logical_index
+        self._sort_order = order
 
     def _on_double_click(self, index):
         src_index = self.proxy.mapToSource(index)
