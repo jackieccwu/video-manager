@@ -82,17 +82,20 @@ class NjavScraper(BaseScraper):
             if year_match:
                 release_year = int(year_match.group(0))
 
-            # Split by commas — short fields are actresses, long ones are title
+            # Split by commas — actresses come before title, are short + few words
             fields = [f.strip() for f in rest.split(",") if f.strip()]
 
-            # Filter out site names that appear as tokens
             _SITE_NAMES = frozenset({"123AV", "MissAv", "njav", "Njav"})
             actresses: list[str] = []
             title_parts: list[str] = []
             for field in fields:
                 if field in _SITE_NAMES:
                     continue
-                if len(field) <= 20:
+                words = field.split()
+                # Actress: 2 words, ≤25 chars, before any title text.
+                # Single-word fields go to title (actress names on njav
+                # are romaji First+Last; titles are sometimes single words).
+                if not title_parts and len(words) == 2 and len(field) <= 25:
                     actresses.append(field)
                 else:
                     title_parts.append(field)

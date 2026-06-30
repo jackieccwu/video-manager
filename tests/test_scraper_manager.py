@@ -59,12 +59,18 @@ def test_t1_priority_ordering():
             call_order.append(self.name)
             return None
 
-    mgr = ScraperManager()
-    mgr.register(TrackingScraper("low", priority=1))
-    mgr.register(TrackingScraper("high", priority=10))
-    mgr.register(TrackingScraper("mid", priority=5))
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_dir = os.path.join(tmp, "scraper_cache")
+        os.makedirs(cache_dir)
+        mgr = ScraperManager.__new__(ScraperManager)
+        mgr._scrapers = []
+        mgr._cache = {}
+        mgr._cache_dir = cache_dir
+        mgr.register(TrackingScraper("low", priority=1))
+        mgr.register(TrackingScraper("high", priority=10))
+        mgr.register(TrackingScraper("mid", priority=5))
+        mgr.search("ABC-001")
 
-    mgr.search("ABC-001")
     check("high first", call_order[0] == "high")
     check("mid second", call_order[1] == "mid")
     check("low third", call_order[2] == "low")
@@ -72,25 +78,31 @@ def test_t1_priority_ordering():
 
 def test_t2_error_logged():
     print("\n[T2] scraper errors are logged, not silently swallowed")
-    mgr = ScraperManager()
-    mgr.register(FakeScraper("bad", priority=10, should_raise=True))
-    mgr.register(FakeScraper("good", priority=5,
-        result=ScrapeResult(code_number="ABC-001", title="Test")))
+    with tempfile.TemporaryDirectory() as tmp:
+        cache_dir = os.path.join(tmp, "scraper_cache")
+        os.makedirs(cache_dir)
+        mgr = ScraperManager.__new__(ScraperManager)
+        mgr._scrapers = []
+        mgr._cache = {}
+        mgr._cache_dir = cache_dir
+        mgr.register(FakeScraper("bad", priority=10, should_raise=True))
+        mgr.register(FakeScraper("good", priority=5,
+            result=ScrapeResult(code_number="ABC-001", title="Test")))
 
-    import io
-    log_stream = io.StringIO()
-    handler = logging.StreamHandler(log_stream)
-    handler.setLevel(logging.WARNING)
-    logger = logging.getLogger("video-manager.scraper")
-    logger.addHandler(handler)
+        import io
+        log_stream = io.StringIO()
+        handler = logging.StreamHandler(log_stream)
+        handler.setLevel(logging.WARNING)
+        logger = logging.getLogger("video-manager.scraper")
+        logger.addHandler(handler)
 
-    result = mgr.search("ABC-001")
-    log_output = log_stream.getvalue()
-    logger.removeHandler(handler)
+        result = mgr.search("ABC-001")
+        log_output = log_stream.getvalue()
+        logger.removeHandler(handler)
 
-    check("still gets result from good scraper", result is not None)
-    check("result from good", result.title == "Test")
-    check("error logged", "bad" in log_output)
+        check("still gets result from good scraper", result is not None)
+        check("result from good", result.title == "Test")
+        check("error logged", "bad" in log_output)
 
 
 def test_t3_cache_cleanup():
