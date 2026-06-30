@@ -14,6 +14,7 @@ from database import get_session
 from models import Video, StorageDevice
 from config import get_config, save_config
 from services.device_manager import device_for_path, device_info_by_serial
+from services.video_repository import VideoRepository
 from ui.widgets.device_panel import DevicePanelWidget
 from ui.widgets.filter_tags import FilterTagsWidget
 from ui.widgets.search_bar import SearchBarWidget
@@ -292,44 +293,14 @@ class MainWindow(QMainWindow):
 
     # ── Data Loading ──────────────────────────────────
     def _load_videos(self, keyword: str = "", sort_by: str = ""):
-        session = get_session()
-        try:
-            query = session.query(Video)
-
-            # Keyword search (always across all fields)
-            if keyword:
-                like = f"%{keyword}%"
-                query = query.filter(
-                    (Video.file_name.like(like)) |
-                    (Video.title.like(like)) |
-                    (Video.code_number.like(like)) |
-                    (Video.file_path.like(like))
-                )
-
-            # Scope-based tag filters
-            scope = self.search_bar.scope_combo.currentText()
-            selected = self.filter_tags._selected
-            if scope != "全部" and selected:
-                query = self._apply_scope_filter(query, scope, selected, session)
-
-            if sort_by == "文件大小":
-                query = query.order_by(Video.file_size.desc())
-            elif sort_by == "时长":
-                query = query.order_by(Video.duration.desc())
-            elif sort_by == "日期最旧":
-                query = query.order_by(Video.created_at.asc())
-            elif sort_by == "名称 A-Z":
-                query = query.order_by(Video.file_name.asc())
-            else:
-                query = query.order_by(Video.created_at.desc())
-
-            videos = query.all()
-            self.video_table.set_videos(videos)
-            self.video_grid.set_videos(videos)
-
-            self.status_bar.showMessage(f"共 {len(videos)} 个视频")
-        finally:
-            session.close()
+        repo = VideoRepository()
+        scope = self.search_bar.scope_combo.currentText()
+        selected = self.filter_tags._selected if scope != "全部" and self.filter_tags._selected else None
+        videos = repo.list_videos(keyword=keyword, scope=scope,
+                                  selected=selected, sort_by=sort_by)
+        self.video_table.set_videos(videos, sort_by)
+        self.video_grid.set_videos(videos)
+        self.status_bar.showMessage(f"共 {len(videos)} 个视频")
 
     # ── Slots ─────────────────────────────────────────
     def _add_directory(self):
@@ -515,47 +486,7 @@ class MainWindow(QMainWindow):
     def _on_search(self, keyword: str, sort_by: str):
         self._load_videos(keyword, sort_by)
 
-    @staticmethod
-    def _apply_scope_filter(query, scope: str, values: set[str], session):
-        """Apply scope-based filter to query. Returns modified query."""
-        from models import Actress, Tag as TagModel, video_actresses, video_tags
-        q = query
 
-        if scope == "女优":
-            q = q.filter(Video.actresses.any(Actress.name.in_(values)))
-        elif scope == "标签":
-            q = q.filter(Video.tags.any(TagModel.tag_name.in_(values)))
-        elif scope == "解析度":
-            conditions = []
-            for v in values:
-                if v == "4K":
-                    conditions.append(Video.height >= 2160)
-                elif v == "1080p":
-                    conditions.append((Video.height >= 1080) & (Video.height < 2160))
-                elif v == "720p":
-                    conditions.append((Video.height >= 720) & (Video.height < 1080))
-                elif v == "SD":
-                    conditions.append(Video.height < 720)
-            if conditions:
-                from sqlalchemy import or_
-                q = q.filter(or_(*conditions))
-        elif scope == "档案大小":
-            GB = 1073741824
-            conditions = []
-            for v in values:
-                if v == "< 1 GB":
-                    conditions.append(Video.file_size < GB)
-                elif v == "1-5 GB":
-                    conditions.append((Video.file_size >= GB) & (Video.file_size < 5 * GB))
-                elif v == "5-10 GB":
-                    conditions.append((Video.file_size >= 5 * GB) & (Video.file_size < 10 * GB))
-                elif v == "> 10 GB":
-                    conditions.append(Video.file_size > 10 * GB)
-            if conditions:
-                from sqlalchemy import or_
-                q = q.filter(or_(*conditions))
-
-        return q
 
     def _on_scope_changed(self, scope: str):
         self.filter_tags.set_scope(scope)
@@ -567,47 +498,27 @@ class MainWindow(QMainWindow):
 
     def _on_device_selected(self, serial: str):
         """Filter videos by device serial (not path prefix)."""
-        session = get_session()
-        try:
-            query = session.query(Video).filter(
-                Video.source_device_serial == serial
-            )
-            # Apply scope filter
-            scope = self.search_bar.scope_combo.currentText()
-            selected = self.filter_tags._selected
-            if scope != "全部" and selected:
-                query = self._apply_scope_filter(
-                    query, scope, selected, session)
-            query = query.order_by(Video.created_at.desc())
-            videos = query.all()
-            self.video_table.set_videos(videos)
-            self.video_grid.set_videos(videos)
-            self.status_bar.showMessage(f"共 {len(videos)} 个视频")
-        finally:
-            session.close()
+        repo = VideoRepository()
+        scope = self.search_bar.scope_combo.currentText()
+        selected = self.filter_tags._selected if scope != "全部" and self.filter_tags._selected else None
+        sort_by = self.search_bar.sort_combo.currentText()
+        videos = repo.list_by_device(serial, scope=scope,
+                                     selected=selected, sort_by=sort_by)
+        self.video_table.set_videos(videos, sort_by)
+        self.video_grid.set_videos(videos)
+        self.status_bar.showMessage(f"共 {len(videos)} 个视频")
 
     def _on_directory_selected(self, path: str, serial: str = ""):
         """Filter videos by directory path AND device serial."""
-        session = get_session()
-        try:
-            query = session.query(Video)
-            if serial:
-                query = query.filter(Video.source_device_serial == serial)
-            prefix = path if path.endswith("\\") else path + "\\"
-            query = query.filter(Video.file_path.like(prefix + "%"))
-            # Apply scope filter
-            scope = self.search_bar.scope_combo.currentText()
-            selected = self.filter_tags._selected
-            if scope != "全部" and selected:
-                query = self._apply_scope_filter(
-                    query, scope, selected, session)
-            query = query.order_by(Video.created_at.desc())
-            videos = query.all()
-            self.video_table.set_videos(videos)
-            self.video_grid.set_videos(videos)
-            self.status_bar.showMessage(f"共 {len(videos)} 个视频")
-        finally:
-            session.close()
+        repo = VideoRepository()
+        scope = self.search_bar.scope_combo.currentText()
+        selected = self.filter_tags._selected if scope != "全部" and self.filter_tags._selected else None
+        sort_by = self.search_bar.sort_combo.currentText()
+        videos = repo.list_by_directory(path, serial=serial, scope=scope,
+                                        selected=selected, sort_by=sort_by)
+        self.video_table.set_videos(videos, sort_by)
+        self.video_grid.set_videos(videos)
+        self.status_bar.showMessage(f"共 {len(videos)} 个视频")
 
     def _show_detail(self, video: Video):
         self.detail_panel.show_video(video)
@@ -726,19 +637,14 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
 
-        session = get_session()
+        repo = VideoRepository()
         try:
-            deleted = session.query(Video).filter(
-                Video.id.in_(video_ids)
-            ).delete(synchronize_session=False)
-            session.commit()
+            deleted = repo.delete_records(video_ids)
             self._load_videos()
             self.device_panel.refresh()
             self.status_bar.showMessage(f"已删除 {deleted} 条记录")
         except Exception as e:
             QMessageBox.critical(self, "错误", f"删除失败:\n{e}")
-        finally:
-            session.close()
 
     def _on_delete_files(self, video_ids: list[int]):
         """Remove video records from DB AND delete files from disk."""
@@ -784,23 +690,11 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.Yes:
             return
 
-        session = get_session()
-        try:
-            videos = session.query(Video).filter(Video.id.in_(video_ids)).all()
-            for v in videos:
-                v.title = None
-                v.release_year = None
-                v.metadata_source = ""
-                v.actresses.clear()
-                v.tags.clear()
-            session.commit()
-            self._load_videos()
-            self.device_panel.refresh()
-            self.status_bar.showMessage(f"已清除 {len(videos)} 个视频的元数据")
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"清除失败:\n{e}")
-        finally:
-            session.close()
+        repo = VideoRepository()
+        count = repo.clear_metadata(video_ids)
+        self._load_videos()
+        self.device_panel.refresh()
+        self.status_bar.showMessage(f"已清除 {count} 个视频的元数据")
 
     def _on_fetch_metadata_batch(self, video_ids: list[int]):
         """Fetch metadata for selected videos (called from context menu)."""
