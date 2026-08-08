@@ -24,14 +24,29 @@ class SortProxy(QSortFilterProxyModel):
     Overriding lessThan ensures Python int/float values compare correctly.
     """
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._sort_keys: list[tuple[int, Qt.SortOrder]] = []
+
+    def set_sort_keys(self, keys: list[tuple[int, Qt.SortOrder]]) -> None:
+        self._sort_keys = keys
+        self.invalidate()
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.AscendingOrder) -> None:
+        """Run Qt's stable sort without applying a second global reversal."""
+        super().sort(column, Qt.AscendingOrder)
+
     def lessThan(self, left, right):
-        lv = self.sourceModel().data(left, self.sortRole())
-        rv = self.sourceModel().data(right, self.sortRole())
-        # Numeric columns return int/float; strings return str.
-        # Try numeric first, fall back to default QVariant comparison.
-        if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
-            return lv < rv
-        return super().lessThan(left, right)
+        keys = self._sort_keys or [(left.column(), self.sortOrder())]
+        model = self.sourceModel()
+        for column, order in keys:
+            lv = model.data(model.index(left.row(), column), self.sortRole())
+            rv = model.data(model.index(right.row(), column), self.sortRole())
+            if lv == rv:
+                continue
+            result = lv < rv
+            return result if order == Qt.AscendingOrder else not result
+        return False
 
 
 COLUMN_STATE_FILE = str(Path.home() / ".video-manager" / "column_state.json")
@@ -533,9 +548,11 @@ class VideoTableView(QWidget):
             col, order = -1, Qt.DescendingOrder  # "日期最新" or default
 
         if col >= 0:
+            self.proxy.set_sort_keys([(col, order)])
             self.proxy.sort(col, order)
             hdr.setSortIndicator(col, order)
         else:
+            self.proxy.set_sort_keys([])
             self.proxy.sort(-1, Qt.AscendingOrder)
             hdr.setSortIndicatorShown(False)
 
@@ -544,6 +561,15 @@ class VideoTableView(QWidget):
     def _on_sort_indicator_changed(self, logical_index: int, order: Qt.SortOrder):
         self._sort_column = logical_index
         self._sort_order = order
+        previous = [key for key in self.proxy._sort_keys
+                    if key[0] != logical_index]
+        self.proxy.set_sort_keys([(logical_index, order)] + previous[:1])
+        header = self.table.horizontalHeader()
+        if (header.sortIndicatorSection() != logical_index or
+                header.sortIndicatorOrder() != order):
+            header.setSortIndicator(logical_index, order)
+        header.setSortIndicatorShown(True)
+        self.proxy.sort(logical_index, order)
 
     def _on_double_click(self, index):
         src_index = self.proxy.mapToSource(index)
